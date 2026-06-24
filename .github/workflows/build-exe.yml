@@ -35,12 +35,7 @@ jobs:
         Write-Output "ffmpeg.exe size: $((Get-Item .\ffmpeg.exe).Length / 1MB) MB"
     
     - name: Build EXE with PyInstaller
-      run: |
-        pyinstaller --onefile --name keyframe_extractor `
-          --add-binary "ffmpeg.exe;." `
-          --add-binary "ffprobe.exe;." `
-          --hidden-import PIL._
-          keyframe_extractor.py
+      run: pyinstaller --onefile --name keyframe_extractor --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." keyframe_extractor.py
     
     - name: Upload artifact
       uses: actions/upload-artifact@v4
