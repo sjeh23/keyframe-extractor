@@ -20,11 +20,27 @@ jobs:
     - name: Install dependencies
       run: |
         pip install -r requirements.txt
-        pip install pyinstaller
+        pip install pyinstaller Pillow imagehash
     
-    - name: Build EXE
+    - name: Download ffmpeg (Windows)
+      shell: pwsh
       run: |
-        pyinstaller --onefile --name keyframe_extractor keyframe_extractor.py
+        Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+        Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_temp"
+        # 复制 ffmpeg.exe 和 ffprobe.exe 到项目目录
+        $binDir = Get-ChildItem -Path "ffmpeg_temp" -Directory | Select-Object -First 1
+        Copy-Item "$($binDir.FullName)\bin\ffmpeg.exe" -Destination ".\ffmpeg.exe"
+        Copy-Item "$($binDir.FullName)\bin\ffprobe.exe" -Destination ".\ffprobe.exe"
+        Remove-Item -Recurse -Force "ffmpeg.zip", "ffmpeg_temp"
+        Write-Output "ffmpeg.exe size: $((Get-Item .\ffmpeg.exe).Length / 1MB) MB"
+    
+    - name: Build EXE with PyInstaller
+      run: |
+        pyinstaller --onefile --name keyframe_extractor `
+          --add-binary "ffmpeg.exe;." `
+          --add-binary "ffprobe.exe;." `
+          --hidden-import PIL._
+          keyframe_extractor.py
     
     - name: Upload artifact
       uses: actions/upload-artifact@v4
