@@ -1,242 +1,374 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-关键帧提取器 — Keyframe Extractor v1
-给带货视频抽关键帧，去重后输出
-
-用法:
-  python3 keyframe_extractor.py 视频.mp4
-  python3 keyframe_extractor.py 视频.mp4 -o ./output_frames -s 0.15
-
-参数:
-  -o, --output    输出目录（默认: ./frames_视频名）
-  -s, --scene     场景检测敏感度 0~1，越低帧越多（默认: 0.15）
-  -m, --method    抽帧方式: scene=场景检测, uniform=均匀抽帧, both=两者结合（默认: both）
-  -r, --rate      均匀抽帧每秒取几帧（默认: 1）
-  -t, --threshold 感知哈希去重阈值 0~64，越小去重越严（默认: 6）
+关键帧提取器 v2 — GUI 版
+带货视频抽关键帧，去重后输出
 """
-
-import os
-import sys
-import argparse
-import subprocess
-import shutil
+import os, sys, json, subprocess, threading, shutil, time, traceback
 from pathlib import Path
 
+# ---- 错误日志 ----
+ERROR_LOG = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'kf_error.log')
+def log_error(msg):
+    with open(ERROR_LOG, 'a', encoding='utf-8') as f:
+        f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {msg}\n')
+
 try:
-    from PIL import Image
-    import imagehash
-except ImportError:
-    print("安装依赖: pip3 install Pillow imagehash")
-    sys.exit(1)
-
-
-def extract_frames(video_path, output_dir, method, scene_threshold, uniform_rate):
-    """用 ffmpeg 抽帧"""
-    os.makedirs(output_dir, exist_ok=True)
-    
-    cmds = []
-    
-    if method in ("scene", "both"):
-        # 场景检测抽帧
-        cmds.append([
-            "ffmpeg", "-i", video_path,
-            "-vf", f"select='gt(scene,{scene_threshold})'",
-            "-vsync", "vfr",
-            os.path.join(output_dir, "scene_%04d.jpg")
-        ])
-    
-    if method in ("uniform", "both"):
-        # 均匀抽帧
-        cmds.append([
-            "ffmpeg", "-i", video_path,
-            "-vf", f"fps={uniform_rate}",
-            os.path.join(output_dir, "uniform_%04d.jpg")
-        ])
-    
-    for cmd in cmds:
-        print(f"  ffmpeg {' '.join(cmd[3:])}")
-        subprocess.run(cmd, capture_output=True, timeout=120)
-
-
-def remove_small_images(output_dir, min_size=5000):
-    """移除过小的文件（判断为无效帧）"""
-    for f in os.listdir(output_dir):
-        path = os.path.join(output_dir, f)
-        if os.path.isfile(path) and os.path.getsize(path) < min_size:
-            os.remove(path)
-            print(f"  🗑 移除过小: {f}")
-
-
-def deduplicate_frames(output_dir, threshold):
-    """感知哈希去重"""
-    frames = sorted([
-        f for f in os.listdir(output_dir)
-        if f.lower().endswith(('.jpg', '.jpeg', '.png'))
-    ])
-    if not frames:
-        return
-    
-    hashes = []
-    for f in frames:
-        path = os.path.join(output_dir, f)
-        try:
-            img = Image.open(path)
-            h = imagehash.average_hash(img, hash_size=8)
-            hashes.append((f, h, os.path.getsize(path)))
-        except Exception as e:
-            print(f"  ⚠ 哈希失败 {f}: {e}")
-    
-    # 分组合并相似帧，保留每组最大的
-    used = set()
-    groups = []
-    for i, (f1, h1, s1) in enumerate(hashes):
-        if i in used:
-            continue
-        group_indices = [i]
-        used.add(i)
-        for j, (f2, h2, s2) in enumerate(hashes):
-            if j in used:
-                continue
-            if (h1 - h2) <= threshold:
-                group_indices.append(j)
-                used.add(j)
-        # 取文件最大的一帧
-        best = max(group_indices, key=lambda x: hashes[x][2])
-        groups.append(hashes[best][0])
-        if len(group_indices) > 1:
-            # 删掉同组其他帧
-            for idx in group_indices:
-                if idx != best:
-                    path = os.path.join(output_dir, hashes[idx][0])
-                    if os.path.exists(path):
-                        os.remove(path)
-    
-    groups.sort()
-    print(f"  去重: {len(hashes)} → {len(groups)} 帧")
-    
-    # 重命名成连续编号
-    for i, old_name in enumerate(groups):
-        old_path = os.path.join(output_dir, old_name)
-        new_name = f"keyframe_{i+1:04d}.jpg"
-        new_path = os.path.join(output_dir, new_name)
-        if old_path != new_path:
-            os.rename(old_path, new_path)
-    
-    return groups
-
-
-def get_video_info(video_path):
-    """读取视频信息"""
-    try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
-             "-show_format", "-show_streams", video_path],
-            capture_output=True, text=True, timeout=30
-        )
-        import json
-        data = json.loads(result.stdout)
-        fmt = data.get("format", {})
-        duration = float(fmt.get("duration", 0))
-        
-        for s in data.get("streams", []):
-            if s["codec_type"] == "video":
-                return {
-                    "duration": duration,
-                    "width": s.get("width"),
-                    "height": s.get("height"),
-                    "fps": s.get("r_frame_rate", ""),
-                    "codec": s.get("codec_name", ""),
-                }
-    except Exception as e:
-        return {"duration": 0, "error": str(e)}
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="关键帧提取器 — 从带货视频中抽取关键帧",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-示例:
-  python3 keyframe_extractor.py demo.mp4
-  python3 keyframe_extractor.py demo.mp4 -s 0.1 -o ./关键帧
-  python3 keyframe_extractor.py demo.mp4 -m uniform -r 2
-        """
-    )
-    parser.add_argument("video", help="输入视频文件路径")
-    parser.add_argument("-o", "--output", help="输出目录（默认自动生成）")
-    parser.add_argument("-s", "--scene", type=float, default=0.15,
-                       help="场景检测敏感度 0~1（默认 0.15）")
-    parser.add_argument("-m", "--method", choices=["scene", "uniform", "both"],
-                       default="both", help="抽帧方式（默认 both）")
-    parser.add_argument("-r", "--rate", type=float, default=1.0,
-                       help="均匀抽帧：每秒取几帧（默认 1）")
-    parser.add_argument("-t", "--threshold", type=int, default=6,
-                       help="感知哈希去重阈值 0~64（默认 6）")
-    
-    args = parser.parse_args()
-    
-    if not os.path.isfile(args.video):
-        print(f"❌ 文件不存在: {args.video}")
-        sys.exit(1)
-    
-    # 输出目录
-    video_name = Path(args.video).stem
-    output_dir = args.output or f"./frames_{video_name}"
-    
-    print(f"\n{'='*50}")
-    print(f"🎬 关键帧提取器")
-    print(f"{'='*50}")
-    
-    # 视频信息
-    info = get_video_info(args.video)
-    if info.get("error"):
-        print(f"⚠ {info['error']}")
-    else:
-        print(f"视频: {video_name}")
-        print(f"时长: {info['duration']:.1f}s")
-        print(f"分辨率: {info.get('width')}x{info.get('height')}")
-        print(f"帧率: {info.get('fps')}")
-    
-    print(f"\n⚙ 参数:")
-    print(f"  抽帧方式: {args.method}")
-    print(f"  场景敏感度: {args.scene}")
-    print(f"  均匀抽帧: {args.rate}fps")
-    print(f"  去重阈值: {args.threshold}")
-    
-    # Step 1: 抽帧
-    print(f"\n📷 Step 1: 抽帧 → {output_dir}")
-    if os.path.exists(output_dir):
-        shutil.rmtree(output_dir)
-    extract_frames(args.video, output_dir, args.method, args.scene, args.rate)
-    
-    # Step 2: 移除过小文件
-    print(f"\n🧹 Step 2: 移除无效帧")
-    remove_small_images(output_dir)
-    
-    # Step 3: 去重
-    print(f"\n🔍 Step 3: 感知哈希去重")
-    groups = deduplicate_frames(output_dir, args.threshold)
-    
-    if groups:
-        print(f"\n✅ 完成！共 {len(groups)} 个关键帧")
-        print(f"   输出目录: {output_dir}")
-        
-        # 按大小排序展示
-        frames = []
-        for f in os.listdir(output_dir):
-            path = os.path.join(output_dir, f)
+    # ---- 查找内置 ffmpeg ----
+    def _find_ffmpeg():
+        if getattr(sys, 'frozen', False):
+            base = sys._MEIPASS
+        else:
+            base = os.path.dirname(os.path.abspath(__file__))
+        for name in ('ffmpeg.exe', 'ffmpeg'):
+            path = os.path.join(base, name)
             if os.path.isfile(path):
-                frames.append((f, os.path.getsize(path)))
-        frames.sort(key=lambda x: x[1], reverse=True)
-        
-        print(f"\n📋 帧列表（按信息量排序）:")
-        for f, size in frames:
-            kb = size / 1024
-            bar = "█" * min(int(kb / 5), 20)
-            print(f"   {f}  {kb:5.0f}KB {bar}")
-    else:
-        print("\n⚠ 未提取到任何关键帧，试试降低 -s 参数")
+                return path
+        exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        for name in ('ffmpeg.exe', 'ffmpeg'):
+            path = os.path.join(exe_dir, name)
+            if os.path.isfile(path):
+                return path
+        return 'ffmpeg'
 
+    FFMPEG = _find_ffmpeg()
+    log_error(f'ffmpeg path: {FFMPEG}')
+    FFPROBE = FFMPEG.replace('ffmpeg.exe', 'ffprobe.exe').replace('ffmpeg', 'ffprobe')
+    if FFPROBE == FFMPEG:
+        FFPROBE = 'ffprobe'
 
-if __name__ == "__main__":
-    main()
+    # ---- 核心功能 ----
+    def get_video_info(video_path):
+        try:
+            r = subprocess.run([FFPROBE, '-v', 'quiet', '-print_format', 'json',
+                                '-show_format', '-show_streams', video_path],
+                               capture_output=True, text=True, timeout=30)
+            data = json.loads(r.stdout)
+            fmt = data.get('format', {})
+            dur = float(fmt.get('duration', 0))
+            for s in data.get('streams', []):
+                if s['codec_type'] == 'video':
+                    fps_str = s.get('r_frame_rate', '')
+                    fps = eval(fps_str) if '/' in fps_str else float(fps_str)
+                    return {'duration': dur, 'width': s.get('width'),
+                            'height': s.get('height'), 'fps': fps}
+        except Exception as e:
+            return {'duration': 0, 'error': str(e)}
+
+    def extract_frames(video_path, output_dir, method, scene_threshold, uniform_rate):
+        os.makedirs(output_dir, exist_ok=True)
+        if method in ('scene', 'both'):
+            subprocess.run([FFMPEG, '-i', video_path,
+                            '-vf', f"select='gt(scene,{scene_threshold})'",
+                            '-vsync', 'vfr',
+                            os.path.join(output_dir, 'scene_%04d.jpg')],
+                           capture_output=True, timeout=300)
+        if method in ('uniform', 'both'):
+            subprocess.run([FFMPEG, '-i', video_path,
+                            '-vf', f'fps={uniform_rate}',
+                            os.path.join(output_dir, 'uniform_%04d.jpg')],
+                           capture_output=True, timeout=300)
+
+    def remove_small(output_dir, min_size=5000):
+        for f in os.listdir(output_dir):
+            p = os.path.join(output_dir, f)
+            if os.path.isfile(p) and os.path.getsize(p) < min_size:
+                os.remove(p)
+
+    def deduplicate(output_dir, threshold):
+        from PIL import Image
+        import imagehash
+        frames = sorted([f for f in os.listdir(output_dir)
+                         if f.lower().endswith(('.jpg', '.jpeg', '.png'))])
+        if not frames:
+            return 0, []
+        hashes = []
+        for f in frames:
+            try:
+                img = Image.open(os.path.join(output_dir, f))
+                h = imagehash.average_hash(img, hash_size=8)
+                hashes.append((f, h, os.path.getsize(os.path.join(output_dir, f))))
+            except:
+                pass
+        used = set()
+        groups = []
+        for i, (f1, h1, s1) in enumerate(hashes):
+            if i in used: continue
+            group = [i]
+            used.add(i)
+            for j, (f2, h2, s2) in enumerate(hashes):
+                if j in used: continue
+                if (h1 - h2) <= threshold:
+                    group.append(j)
+                    used.add(j)
+            best = max(group, key=lambda x: hashes[x][2])
+            groups.append(hashes[best][0])
+            for idx in group:
+                if idx != best:
+                    p = os.path.join(output_dir, hashes[idx][0])
+                    if os.path.exists(p): os.remove(p)
+        groups.sort()
+        for i, old in enumerate(groups):
+            old_p = os.path.join(output_dir, old)
+            new_p = os.path.join(output_dir, f'keyframe_{i+1:04d}.jpg')
+            if old_p != new_p: os.rename(old_p, new_p)
+        # 获取文件列表用于结果展示
+        result_files = []
+        for f in sorted(os.listdir(output_dir)):
+            if f.lower().endswith('.jpg'):
+                p = os.path.join(output_dir, f)
+                result_files.append((f, os.path.getsize(p)))
+        result_files.sort(key=lambda x: x[1], reverse=True)
+        return len(groups), result_files
+
+    # ---- GUI ----
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    class App:
+        def __init__(self):
+            self.root = tk.Tk()
+            self.root.title('关键帧提取器 v2')
+            self.root.geometry('680x580')
+            self.root.resizable(False, False)
+            self.root.configure(bg='#f5f5f5')
+
+            self.video_path = ''
+            self.running = False
+
+            self._build_ui()
+            # 错误时退出，但记录日志
+            self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        def _on_close(self):
+            self.root.destroy()
+
+        def _build_ui(self):
+            # 标题
+            tk.Label(self.root, text='🎬 关键帧提取器', font=('Arial', 18, 'bold'),
+                     bg='#f5f5f5', fg='#333').pack(pady=(20, 2))
+            tk.Label(self.root, text='从带货视频中自动提取关键帧', font=('Arial', 10),
+                     bg='#f5f5f5', fg='#888').pack(pady=(0, 12))
+
+            # 视频文件
+            f1 = tk.Frame(self.root, bg='#f5f5f5')
+            f1.pack(fill='x', padx=30, pady=4)
+            tk.Label(f1, text='视频文件:', font=('Arial', 10), bg='#f5f5f5',
+                     width=10, anchor='w').pack(side='left')
+            self.video_entry = tk.Entry(f1, font=('Arial', 10), bg='white', relief='solid', bd=1)
+            self.video_entry.pack(side='left', fill='x', expand=True, ipady=2)
+            tk.Button(f1, text='浏览…', command=self._browse_video,
+                      font=('Arial', 9), bg='#e0e0e0', relief='flat', padx=10).pack(side='left', padx=(6,0))
+
+            self.info_label = tk.Label(self.root, text='', font=('Arial', 9),
+                                        bg='#f5f5f5', fg='#666')
+            self.info_label.pack(anchor='w', padx=30, pady=(2, 6))
+
+            # 参数
+            pf = tk.Frame(self.root, bg='white', relief='solid', bd=1)
+            pf.pack(fill='x', padx=30, pady=4)
+            tk.Label(pf, text='⚙ 参数设置', font=('Arial', 11, 'bold'),
+                     bg='white', fg='#333').pack(anchor='w', padx=12, pady=(8, 2))
+
+            # 抽帧方式
+            self.method_var = tk.StringVar(value='both')
+            r1 = tk.Frame(pf, bg='white')
+            r1.pack(fill='x', padx=12, pady=3)
+            tk.Label(r1, text='抽帧方式:', bg='white', width=12, anchor='w').pack(side='left')
+            for text, val in [('场景检测', 'scene'), ('均匀抽帧', 'uniform'), ('两者结合', 'both')]:
+                tk.Radiobutton(r1, text=text, variable=self.method_var, value=val,
+                              bg='white').pack(side='left', padx=(0, 10))
+
+            # 场景敏感度
+            r2 = tk.Frame(pf, bg='white')
+            r2.pack(fill='x', padx=12, pady=3)
+            tk.Label(r2, text='场景敏感度:', bg='white', width=12, anchor='w').pack(side='left')
+            self.scene_var = tk.DoubleVar(value=0.15)
+            tk.Scale(r2, from_=0.05, to=0.5, resolution=0.05, orient='horizontal',
+                    variable=self.scene_var, length=200, bg='white',
+                    showvalue=True, highlightthickness=0).pack(side='left')
+            tk.Label(r2, text='(低=多帧)', bg='white', fg='#999',
+                    font=('Arial', 8)).pack(side='left', padx=(6,0))
+
+            # 每秒取帧
+            r3 = tk.Frame(pf, bg='white')
+            r3.pack(fill='x', padx=12, pady=3)
+            tk.Label(r3, text='每秒取帧:', bg='white', width=12, anchor='w').pack(side='left')
+            self.rate_var = tk.DoubleVar(value=1.0)
+            tk.Scale(r3, from_=0.2, to=3.0, resolution=0.2, orient='horizontal',
+                    variable=self.rate_var, length=200, bg='white',
+                    showvalue=True, highlightthickness=0).pack(side='left')
+            tk.Label(r3, text='fps', bg='white', fg='#999',
+                    font=('Arial', 8)).pack(side='left', padx=(6,0))
+
+            # 去重阈值
+            r4 = tk.Frame(pf, bg='white')
+            r4.pack(fill='x', padx=12, pady=3)
+            tk.Label(r4, text='去重阈值:', bg='white', width=12, anchor='w').pack(side='left')
+            self.thresh_var = tk.IntVar(value=6)
+            tk.Scale(r4, from_=1, to=20, orient='horizontal',
+                    variable=self.thresh_var, length=200, bg='white',
+                    showvalue=True, highlightthickness=0).pack(side='left')
+            tk.Label(r4, text='(小=去重严)', bg='white', fg='#999',
+                    font=('Arial', 8)).pack(side='left', padx=(6,0))
+
+            # 输出目录
+            f2 = tk.Frame(self.root, bg='#f5f5f5')
+            f2.pack(fill='x', padx=30, pady=6)
+            tk.Label(f2, text='输出目录:', font=('Arial', 10), bg='#f5f5f5',
+                     width=10, anchor='w').pack(side='left')
+            self.out_entry = tk.Entry(f2, font=('Arial', 10), bg='white', relief='solid', bd=1)
+            self.out_entry.pack(side='left', fill='x', expand=True, ipady=2)
+            tk.Button(f2, text='选择…', command=self._browse_output,
+                      font=('Arial', 9), bg='#e0e0e0', relief='flat', padx=10).pack(side='left', padx=(6,0))
+
+            # 按钮
+            self.btn_frame = tk.Frame(self.root, bg='#f5f5f5')
+            self.btn_frame.pack(pady=8)
+            self.start_btn = tk.Button(self.btn_frame, text='🚀 开始提取',
+                                       font=('Arial', 13, 'bold'),
+                                       bg='#2563eb', fg='white', relief='flat',
+                                       padx=28, pady=8, command=self._start_extract)
+            self.start_btn.pack()
+
+            # 状态
+            self.status_text = tk.Label(self.root, text='就绪', font=('Arial', 10),
+                                         bg='#f5f5f5', fg='#555')
+            self.status_text.pack()
+            self.progress = ttk.Progressbar(self.root, length=500, mode='indeterminate')
+
+            # 结果区
+            self.result_text = tk.Text(self.root, font=('Arial', 10), bg='white',
+                                        fg='#333', relief='solid', bd=1,
+                                        height=8, state='disabled')
+            self.result_text.pack(fill='both', expand=True, padx=30, pady=(6, 20))
+
+        def _log_result(self, text):
+            self.result_text.configure(state='normal')
+            self.result_text.insert('end', text + '\n')
+            self.result_text.see('end')
+            self.result_text.configure(state='disabled')
+            self.root.update_idletasks()
+
+        def _browse_video(self):
+            path = filedialog.askopenfilename(
+                title='选择视频文件',
+                filetypes=[('视频文件', '*.mp4 *.mov *.avi *.webm *.mkv'), ('所有文件', '*.*')])
+            if path:
+                self.video_path = path
+                self.video_entry.delete(0, 'end')
+                self.video_entry.insert(0, path)
+                # 显示信息
+                info = get_video_info(path)
+                if info.get('error'):
+                    self.info_label.config(text=info['error'], fg='red')
+                else:
+                    self.info_label.config(
+                        text=f'⏱ {info["duration"]:.0f}s  |  📐 {info["width"]}×{info["height"]}  |  📊 {info["fps"]:.0f}fps',
+                        fg='#666')
+                # 自动输出目录
+                default_out = os.path.join(os.path.dirname(path),
+                                           f'frames_{Path(path).stem}')
+                self.out_entry.delete(0, 'end')
+                self.out_entry.insert(0, default_out)
+
+        def _browse_output(self):
+            path = filedialog.askdirectory(title='选择输出目录')
+            if path:
+                self.out_entry.delete(0, 'end')
+                self.out_entry.insert(0, path)
+
+        def _set_running(self, running):
+            self.running = running
+            if running:
+                self.start_btn.config(text='⏳ 处理中…', state='disabled', bg='#93a3b8')
+                self.progress.pack(pady=4)
+                self.progress.start(10)
+                self._log_result('开始处理…')
+            else:
+                self.start_btn.config(text='🚀 开始提取', state='normal', bg='#2563eb')
+                self.progress.stop()
+                self.progress.pack_forget()
+
+        def _start_extract(self):
+            if self.running:
+                return
+            video = self.video_entry.get().strip()
+            output = self.out_entry.get().strip()
+            if not video or not os.path.isfile(video):
+                messagebox.showerror('错误', '请选择有效的视频文件')
+                return
+            if not output:
+                messagebox.showerror('错误', '请选择输出目录')
+                return
+
+            self._set_running(True)
+            scene_val = self.scene_var.get()
+            rate_val = self.rate_var.get()
+            thresh_val = self.thresh_var.get()
+            method = self.method_var.get()
+            start_clock = time.time()
+
+            def run():
+                try:
+                    self.root.after(0, lambda: self._update_status('📷 正在抽帧…'))
+                    if os.path.exists(output):
+                        shutil.rmtree(output)
+                    extract_frames(video, output, method, scene_val, rate_val)
+
+                    self.root.after(0, lambda: self._update_status('🧹 清理无效帧…'))
+                    remove_small(output)
+
+                    self.root.after(0, lambda: self._update_status('🔍 去重中…'))
+                    count, files = deduplicate(output, thresh_val)
+
+                    elapsed = time.time() - start_clock
+                    self.root.after(0, lambda: self._update_status(
+                        f'✅ 完成！共 {count} 个关键帧（耗时 {elapsed:.0f} 秒）'))
+                    self.root.after(0, lambda: self._show_results(output, count, files))
+                    self.root.after(0, lambda: self._set_running(False))
+                except Exception as e:
+                    log_error(traceback.format_exc())
+                    self.root.after(0, lambda: self._update_status(f'❌ 错误: {str(e)}'))
+                    self.root.after(0, lambda: self._set_running(False))
+
+            threading.Thread(target=run, daemon=True).start()
+
+        def _update_status(self, msg):
+            self.status_text.config(text=msg)
+            self._log_result(msg)
+
+        def _show_results(self, output_dir, count, files):
+            self._log_result(f'\n📋 共 {count} 个关键帧，输出到:')
+            self._log_result(f'   {output_dir}\n')
+            for f, size in files[:15]:
+                kb = size / 1024
+                bar = '█' * min(int(kb / 5), 20)
+                self._log_result(f'   {f}  {kb:5.0f}KB {bar}')
+            if len(files) > 15:
+                self._log_result(f'   … 还有 {len(files)-15} 帧')
+            # 尝试打开文件夹
+            try:
+                os.startfile(output_dir)
+            except:
+                pass
+
+        def run(self):
+            try:
+                self.root.mainloop()
+            except Exception as e:
+                log_error(f'GUI Error: {traceback.format_exc()}')
+
+    if __name__ == '__main__':
+        app = App()
+        app.run()
+
+except Exception as e:
+    log_error(f'Startup Error: {traceback.format_exc()}')
+    # 写错误到文件后，用 messagebox 显示
+    try:
+        import tkinter.messagebox
+        tkinter.messagebox.showerror('启动失败', f'程序启动出错，详情见:\n{ERROR_LOG}')
+    except:
+        pass
+    sys.exit(1)
